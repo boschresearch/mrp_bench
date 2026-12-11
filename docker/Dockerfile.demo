@@ -1,0 +1,111 @@
+# MRP-Bench (ICRA 2023) -- replication image, CPU only, headless.
+#
+# Context: the repository root (unlike the upstream docker/Dockerfile, which expects
+# the parent folder as context and downloads pre-traced maps from a URL that is now 404).
+#
+#   docker build -f docker/Dockerfile.demo -t osrr/boschresearch__mrp_bench:demo .
+#   docker run --rm --name osrr_mrpbench --cpus=3 -e NVIDIA_VISIBLE_DEVICES=void \
+#       -e ROS_DOMAIN_ID=43 -v $PWD/experiments_out:/experiments \
+#       osrr/boschresearch__mrp_bench:demo
+#
+# The default command runs docker/run_demo.sh: one full benchmark run (Gazebo + RMF +
+# free_fleet + one Nav2 stack per TurtleBot3) on the warehouse map, MAPF schedule from
+# libMultiRobotPlanning, then the bag analysis of experiments/analyze_bags_folder.py,
+# and prints "[demo] RESULT: PASS|FAIL".
+# Knobs (env): MAP (warehouse|office|airport_terminal), NUM_AGENTS (3), ALGO (ECBS),
+#              SEED (333), RECORDING_TIMEOUT (600 s).
+#
+# Differences to upstream docker/Dockerfile (all needed because of bit rot):
+#  * maps.zip (bwsyncandshare.kit.edu) is gone -> the occupancy maps (.pgm) are re-traced
+#    at build time with the repo's own grid_creator_plugin (patch to building.py from
+#    Installation.md, run gzserver once per map).
+#  * every source repo (RMF galactic-devel, free_fleet, libMultiRobotPlanning, EECBS,
+#    vendor packages) is pinned to its last commit before the upstream HEAD date
+#    (2023-02-22); free_fleet main was rewritten in 2024 (Zenoh) and no longer builds here.
+#  * pip packages pinned to Python 3.8-compatible versions.
+FROM ubuntu:focal
+
+SHELL ["/bin/bash", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
+
+RUN apt-get -y -q update && apt-get install -y \
+      curl gnupg2 lsb-release gcc g++ build-essential cmake wget unzip git \
+      python3-pip libboost-all-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key -o /usr/share/keyrings/ros-archive-keyring.gpg && \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu focal main" \
+      > /etc/apt/sources.list.d/ros2.list && \
+    apt-get -y -q update && apt-get install -y \
+      ros-galactic-ros-base python3-rosdep python3-vcstool python3-colcon-common-extensions \
+      python3-shapely python3-yaml python3-requests python3-matplotlib python3-pandas npm \
+      ros-galactic-navigation2 ros-galactic-nav2-bringup ros-galactic-nav2-gazebo-spawner \
+      'ros-galactic-turtlebot3*' ros-galactic-rmw-cyclonedds-cpp ros-galactic-cyclonedds \
+      ros-galactic-rosbag2 ros-galactic-rosbag2-storage-default-plugins \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m pip install --no-cache-dir \
+      'Flask<3' 'flask-socketio<6' 'flask-cors<4' \
+      'ortools==9.5.2237' 'dotmap==1.3.30' 'networkx==2.8.8'
+
+ENV PIN_DATE=2023-02-22
+COPY docker/pin_repo.sh /usr/local/bin/pin_repo.sh
+
+# libMultiRobotPlanning + EECBS (the MAPF solvers called by bench_node)
+WORKDIR /
+RUN git clone https://github.com/whoenig/libMultiRobotPlanning.git && pin_repo.sh /libMultiRobotPlanning \
+    && mkdir /libMultiRobotPlanning/build && cd /libMultiRobotPlanning/build \
+    && cmake -DCMAKE_BUILD_TYPE=Release .. && make -j3
+RUN git clone https://github.com/Jiaoyang-Li/EECBS.git && pin_repo.sh /EECBS \
+    && cd /EECBS && cmake -DCMAKE_BUILD_TYPE=RELEASE . && make -j3
+
+# Open-RMF galactic from source (+ free_fleet), pinned to the upstream era
+ENV MRP_BENCH_ROOT=/mrp_bench REPO_NAME=mrp_bench
+RUN mkdir -p $MRP_BENCH_ROOT/rmf_ws/src
+WORKDIR $MRP_BENCH_ROOT/rmf_ws
+RUN wget -q https://raw.githubusercontent.com/open-rmf/rmf/galactic/rmf.repos && vcs import src < rmf.repos \
+    && git clone https://github.com/open-rmf/free_fleet.git src/free_fleet \
+    && for d in $(find src -name .git -type d -prune); do pin_repo.sh $(dirname $d); done \
+    && cd src/thirdparty/nlohmann_json_schema_validator_vendor && git checkout -q f5fca6cdb98748e372d519f3ab2601e14fa30c06
+# free_fleet's ROS 1 packages are not used (and not resolvable on a ROS 2 system)
+RUN for p in $(grep -l '<buildtool_depend>catkin' -r src/free_fleet --include=package.xml); do \
+      touch $(dirname $p)/COLCON_IGNORE $(dirname $p)/CATKIN_IGNORE; echo "ignore $(dirname $p)"; done
+RUN apt-get -y -q update && rosdep init && rosdep update --include-eol-distros --rosdistro galactic \
+    && rosdep install --from-paths src --ignore-src --rosdistro galactic -y \
+    && rm -rf /var/lib/apt/lists/*
+# Installation.md: add the grid_creator_plugin to every generated Gazebo world
+COPY docker/patch_building_py.py /tmp/patch_building_py.py
+RUN python3 /tmp/patch_building_py.py src/rmf/rmf_traffic_editor/rmf_building_map_tools/building_map/building.py
+# rmf_demos_maps (only needed as a dependency of rmf_demos) is built without downloading its Fuel
+# models (NO_DOWNLOAD_MODELS); rmf_demos_ign is not used
+RUN source /opt/ros/galactic/setup.bash && MAKEFLAGS=-j3 colcon build --parallel-workers 3 \
+      --packages-skip rmf_demos_ign \
+      --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DNO_DOWNLOAD_MODELS=ON \
+    2>&1 | tail -n 40 && test -f install/rmf_demos/share/rmf_demos/common.launch.xml \
+    && test -f install/free_fleet_server_ros2/lib/free_fleet_server_ros2/free_fleet_server_ros2
+
+# mrp_bench itself (overlay on rmf_ws)
+COPY . $MRP_BENCH_ROOT/$REPO_NAME/
+WORKDIR $MRP_BENCH_ROOT/$REPO_NAME
+RUN cp bench_ws/bench_pkg/bench_pkg/param/docker_config.yaml bench_ws/bench_pkg/bench_pkg/param/config.yaml \
+    && rm -rf build install log rmf_ws && mkdir -p /experiments
+RUN source /opt/ros/galactic/setup.bash && source $MRP_BENCH_ROOT/rmf_ws/install/setup.bash \
+    && colcon build --parallel-workers 3 --cmake-args -DBUILD_TESTING=OFF 2>&1 | tail -n 30 \
+    && test -f install/bench_pkg/share/bench_pkg/param/config.yaml \
+    && test -f install/mrp_bench_maps/share/mrp_bench_maps/maps/warehouse/warehouse.world
+
+# rmf's model downloader no longer finds the Fuel models (pit_crew crawls only page 1): fetch them directly
+COPY docker/fetch_fuel_models.py /usr/local/bin/fetch_fuel_models.py
+RUN RMF_ASSETS=$MRP_BENCH_ROOT/rmf_ws/install/rmf_demos_assets/share/rmf_demos_assets \
+    python3 -I /usr/local/bin/fetch_fuel_models.py launch/mrp_bench_maps/maps install/mrp_bench_maps/share/mrp_bench_maps/maps
+
+# Re-trace the occupancy maps (replacement for the dead maps.zip download)
+COPY docker/trace_map.sh /usr/local/bin/trace_map.sh
+# only the demo map is traced by default (office/airport_terminal: run trace_map.sh <map> in the container)
+RUN trace_map.sh warehouse
+
+COPY docker/run_demo.sh /usr/local/bin/run_demo.sh
+COPY docker/demo_config.py /usr/local/bin/demo_config.py
+ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+WORKDIR $MRP_BENCH_ROOT/$REPO_NAME
+CMD ["/usr/local/bin/run_demo.sh"]
